@@ -1,0 +1,14 @@
+# Natural Language Processing: An Overview
+
+Natural Language Processing (NLP) is a subfield of linguistics, computer science, and artificial intelligence concerned with the interactions between computers and human language, in particular how to program computers to process and analyze large amounts of natural language data.
+
+## Key Techniques
+1. **Tokenization**: Breaking text into words or phrases.
+2. **Sentiment Analysis**: Determining the emotional tone of a text.
+3. **Machine Translation**: Automatically translating text from one language to another.
+
+## Transformer Models
+The introduction of the Transformer architecture has revolutionized NLP. Models like BERT and GPT use self-attention mechanisms to understand the context of words in a sentence.
+
+## Retrieval-Augmented Generation (RAG)
+RAG is a technique that combines retrieval of relevant documents with LLM generation to provide more accurate and grounded answers.
