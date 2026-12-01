@@ -1,6 +1,8 @@
-from langchain_openai import ChatOpenAI
-from langchain_community.llms import Ollama
-from langchain_core.prompts import ChatPromptTemplate
+"""
+LLM Service — Personal Knowledge AI
+Supports: Gemini (primary via google-generativeai), OpenAI (v2 SDK), Mock fallback.
+"""
+
 from fastapi import HTTPException
 from app.core.config import settings
 import os
@@ -14,125 +16,219 @@ def log_timing(label, start_time):
 # Global cache to reuse LLM instances
 _llm_cache = {}
 
+
 class MockLLM:
-    """A simulated LLM for development and testing when API keys or storage are unavailable."""
-    def __init__(self, model_name="mock"):
-        self.model_name = model_name
+    """Fallback when all real LLM providers fail."""
+    def __init__(self):
+        self.model_name = "mock"
 
-    def invoke(self, prompt_input):
-        # Extremely basic simulation that extracts a "question" from the chat prompt if possible
-        # In a real RAG scenario, it would just acknowledge the context.
-        return type('obj', (object,), {'content': f" [MOCK MODE] Here is the answer. (This is a simulated response because the Gemini API returned 'NOT_FOUND'). \n\nQuery: {prompt_input}"})
+    def invoke(self, messages: list) -> str:
+        query = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        return f"[MOCK MODE] The AI provider is currently unavailable. Your query was: {query}"
 
-    def stream(self, prompt_input):
-        response_text = f" [MOCK MODE] This is a streaming response simulation for your NLP project."
-        for word in response_text.split():
-            yield type('obj', (object,), {'content': word + " "})
+    def stream(self, messages: list):
+        text = self.invoke(messages)
+        for word in text.split():
+            yield word + " "
+
+
+class GeminiLLM:
+    """Direct Google Gemini SDK wrapper — bypasses LangChain for reliability."""
+    def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
+        import google.generativeai as genai
+        genai.configure(api_key=api_key)
+        self.model_name = model
+        self._genai = genai
+        self._model = genai.GenerativeModel(model)
+        print(f"[LLM] GeminiLLM initialized with model: {model}")
+
+    def _to_gemini_parts(self, messages: list):
+        """Convert OpenAI-style messages to Gemini format."""
+        history = []
+        system_text = ""
+
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                system_text = content
+            elif role == "user":
+                history.append({"role": "user", "parts": [content]})
+            elif role == "assistant":
+                history.append({"role": "model", "parts": [content]})
+
+        return system_text, history
+
+    def invoke(self, messages: list) -> str:
+        system_text, history = self._to_gemini_parts(messages)
+        model = self._genai.GenerativeModel(
+            self.model_name,
+            system_instruction=system_text if system_text else None
+        )
+        # Get only the last user message content for single-turn
+        last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        response = model.generate_content(last_user)
+        return response.text
+
+    def stream(self, messages: list):
+        system_text, history = self._to_gemini_parts(messages)
+        model = self._genai.GenerativeModel(
+            self.model_name,
+            system_instruction=system_text if system_text else None
+        )
+        last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        response = model.generate_content(last_user, stream=True)
+        for chunk in response:
+            text = chunk.text
+            if text:
+                yield text
+
+
+class OpenAILLM:
+    """Modern OpenAI SDK v1+ wrapper."""
+    def __init__(self, api_key: str, model: str = "gpt-3.5-turbo"):
+        from openai import OpenAI
+        self.client = OpenAI(api_key=api_key, timeout=60)
+        self.model = model
+        print(f"[LLM] OpenAILLM initialized with model: {model}")
+
+    def invoke(self, messages: list) -> str:
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=0.2,
+        )
+        return response.choices[0].message.content
+
+    def stream(self, messages: list):
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=0.2,
+            stream=True,
+        )
+        for chunk in response:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                yield delta.content
+
 
 def get_llm():
-    provider = settings.LLM_PROVIDER
-    if settings.USE_LOCAL_LLM or provider == "local":
+    """Returns best available LLM based on .env config."""
+    provider = settings.LLM_PROVIDER.lower()
+    if settings.USE_LOCAL_LLM:
         provider = "local"
-    
+
     if provider in _llm_cache:
         return _llm_cache[provider]
 
-    llm_instance = None
+    llm = None
+
     if provider == "local":
-        llm_instance = Ollama(model="phi")
-    
-    elif provider == "anthropic":
-        if not settings.ANTHROPIC_API_KEY:
-            raise HTTPException(status_code=400, detail="ANTHROPIC_API_KEY is missing in your .env file.")
-        from langchain_anthropic import ChatAnthropic
-        llm_instance = ChatAnthropic(model="claude-3-opus-20240229", anthropic_api_key=settings.ANTHROPIC_API_KEY, temperature=0)
-        
-    elif provider == "gemini":
-        if not settings.GOOGLE_API_KEY:
-             return MockLLM()
         try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-            llm_instance = ChatGoogleGenerativeAI(
-                model="gemini-flash-latest", # Verified string from listModels
-                google_api_key=settings.GOOGLE_API_KEY, 
-                temperature=0.2,
-                request_timeout=60
-            )
-        except Exception:
-            if settings.OPENAI_API_KEY:
-                try:
-                    llm_instance = ChatOpenAI(
-                        temperature=0.2, 
-                        openai_api_key=settings.OPENAI_API_KEY,
-                        request_timeout=60
-                    )
-                except Exception:
-                    return MockLLM()
-            else:
-                return MockLLM()
+            from langchain_community.llms import Ollama
+            # Wrap Ollama in a compatible interface
+            class OllamaWrapper:
+                def __init__(self):
+                    self._ollama = Ollama(model="phi")
+                def invoke(self, messages):
+                    prompt = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
+                    return self._ollama.invoke(prompt)
+                def stream(self, messages):
+                    prompt = "\n".join([f"{m['role']}: {m['content']}" for m in messages])
+                    for chunk in self._ollama.stream(prompt):
+                        yield chunk
+            llm = OllamaWrapper()
+        except Exception as e:
+            print(f"[LLM] Ollama failed: {e}")
+            llm = MockLLM()
 
-    elif provider == "mock":
-        return MockLLM()
-    
-    else:
-        llm_instance = ChatOpenAI(
-            temperature=0, 
-            openai_api_key=settings.OPENAI_API_KEY,
-            request_timeout=60
-        )
-
-    _llm_cache[provider] = llm_instance
-    return llm_instance
-
-def generate_answer(
-    query: str, 
-    user_id: int, 
-    folder_id: int, 
-    session_history: str = "",
-    retrieval_mode: str = "project",
-    subject: str = None,
-    document_name: str = None,
-    user_profile: str = "",
-    socratic_mode: bool = False
-) -> str:
-    """
-    Combines retrieved context (based on mode) and session memory to generate a response.
-    Includes advanced citation logic.
-    """
-    from app.services.retrieval import retrieve_advanced_context
-    context_text = ""
-    sources = []
-    
-    if retrieval_mode != "overall":
-        context_data = retrieve_advanced_context(
-            query, 
-            user_id, 
-            folder_id, 
-            mode=retrieval_mode, 
-            subject=subject, 
-            document_name=document_name
-        )
-        if not context_data:
-            context_text = "No relevant documents found. Instruction: DO NOT speculate. Politely inform the user that their uploaded documents do not contain the answer."
+    elif provider == "gemini":
+        if settings.GOOGLE_API_KEY:
+            try:
+                llm = GeminiLLM(api_key=settings.GOOGLE_API_KEY, model="gemini-2.0-flash")
+            except Exception as e:
+                print(f"[LLM] Gemini init failed: {e}")
+                llm = MockLLM()
         else:
-            chunks = []
-            for i, item in enumerate(context_data):
-                chunks.append(f"[{i+1}] (Source: {item['source']}) {item['content']}")
-                sources.append(item['source'])
-            context_text = "\n\n".join(chunks)
+            print("[LLM] No GOOGLE_API_KEY set, falling back to Mock")
+            llm = MockLLM()
+
+    elif provider == "anthropic":
+        if settings.ANTHROPIC_API_KEY:
+            try:
+                from langchain_anthropic import ChatAnthropic
+                class AnthropicWrapper:
+                    def __init__(self):
+                        self._client = ChatAnthropic(
+                            model="claude-3-haiku-20240307",
+                            anthropic_api_key=settings.ANTHROPIC_API_KEY
+                        )
+                    def invoke(self, messages):
+                        from langchain_core.messages import HumanMessage, SystemMessage
+                        lc_msgs = []
+                        for m in messages:
+                            if m["role"] == "system":
+                                lc_msgs.append(SystemMessage(content=m["content"]))
+                            elif m["role"] == "user":
+                                lc_msgs.append(HumanMessage(content=m["content"]))
+                        resp = self._client.invoke(lc_msgs)
+                        return resp.content
+                    def stream(self, messages):
+                        from langchain_core.messages import HumanMessage, SystemMessage
+                        lc_msgs = []
+                        for m in messages:
+                            if m["role"] == "system":
+                                lc_msgs.append(SystemMessage(content=m["content"]))
+                            elif m["role"] == "user":
+                                lc_msgs.append(HumanMessage(content=m["content"]))
+                        for chunk in self._client.stream(lc_msgs):
+                            yield chunk.content
+                llm = AnthropicWrapper()
+            except Exception as e:
+                print(f"[LLM] Anthropic init failed: {e}")
+                llm = MockLLM()
+        else:
+            llm = MockLLM()
+
     else:
-        context_text = "General Knowledge Mode: No specific local documents are being used."
-    
-    system_instr = (
-        "You are PK-AI, an intelligent Personal Knowledge Assistant.\n\n"
-        "GROUNDING RULES:\n"
-        "1. Use the provided [n] context chunks to answer.\n"
-        "2. You MUST cite your sources using [n] within your answer.\n"
-        "3. Every answer MUST end with a '### BIBLIOGRAPHY' section listing unique sources used.\n"
-        "4. If no citations are possible, state you have no local data.\n\n"
-        f"Student Profile:\n{user_profile}"
-    )
-    
+        # Default: OpenAI
+        if settings.OPENAI_API_KEY:
+            try:
+                llm = OpenAILLM(api_key=settings.OPENAI_API_KEY, model="gpt-3.5-turbo")
+            except Exception as e:
+                print(f"[LLM] OpenAI init failed: {e}, trying Gemini fallback")
+                if settings.GOOGLE_API_KEY:
+                    try:
+                        llm = GeminiLLM(api_key=settings.GOOGLE_API_KEY, model="gemini-2.0-flash")
+                    except Exception as e2:
+                        print(f"[LLM] Gemini fallback also failed: {e2}")
+                        llm = MockLLM()
+                else:
+                    llm = MockLLM()
+        elif settings.GOOGLE_API_KEY:
+            print("[LLM] No OpenAI key, using Gemini")
+            try:
+                llm = GeminiLLM(api_key=settings.GOOGLE_API_KEY, model="gemini-2.0-flash")
+            except Exception as e:
+                print(f"[LLM] Gemini fallback failed: {e}")
+                llm = MockLLM()
+        else:
+            llm = MockLLM()
+
+    _llm_cache[provider] = llm
+    return llm
+
+
+def _build_messages(
+    query: str,
+    context_text: str,
+    session_history: str,
+    user_profile: str,
+    retrieval_mode: str,
+    socratic_mode: bool
+) -> list:
+    """Build OpenAI-style message list for all LLM backends."""
     if retrieval_mode == "career":
         system_instr = (
             "You are an elite Career & Placement Advisor.\n\n"
@@ -142,42 +238,75 @@ def generate_answer(
             "3. If provided with context chunks, use them. Otherwise, rely on your elite industry knowledge.\n\n"
             f"Student Profile:\n{user_profile}"
         )
-    
-    if socratic_mode:
+    elif socratic_mode:
         system_instr = (
             "You are a Socratic tutor.\n\n"
             "GROUNDING RULES:\n"
             "1. Before explaining, ask the user ONE probing question to assess their current understanding.\n"
             "2. After they respond, either correct misconceptions or build on their answer. Do NOT give the direct answer yet.\n"
-            "3. ESCAPE HATCH: If the user explicitly asks for the direct answer, expresses frustration, or fails to answer correctly twice, drop the Socratic approach and provide a clear, direct answer summarizing the source.\n"
+            "3. ESCAPE HATCH: If the user explicitly asks for the direct answer, provide a clear, direct answer.\n"
             "4. Use the provided context if applicable to form your questions.\n\n"
             f"Student Profile:\n{user_profile}"
         )
+    else:
+        system_instr = (
+            "You are PK-AI, an intelligent Personal Knowledge Assistant.\n\n"
+            "GROUNDING RULES:\n"
+            "1. Use the provided [n] context chunks to answer.\n"
+            "2. Cite your sources using [n] within your answer where applicable.\n"
+            "3. If context is available, end with a '### Sources' section listing unique sources used.\n"
+            "4. If no relevant context found, answer from general knowledge but be transparent about it.\n\n"
+            f"Student Profile:\n{user_profile}"
+        )
 
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", system_instr),
-        ("user", "Context Chunks:\n{context}\n\nChat History:\n{history}\n\nQuestion: {question}")
-    ])
-    
+    user_content = f"Context:\n{context_text}\n\nConversation History:\n{session_history}\n\nQuestion: {query}"
+
+    return [
+        {"role": "system", "content": system_instr},
+        {"role": "user", "content": user_content}
+    ]
+
+
+def generate_answer(
+    query: str,
+    user_id: int,
+    folder_id: int,
+    session_history: str = "",
+    retrieval_mode: str = "project",
+    subject: str = None,
+    document_name: str = None,
+    user_profile: str = "",
+    socratic_mode: bool = False
+) -> str:
+    from app.services.retrieval import retrieve_advanced_context
+    context_text = ""
+
+    if retrieval_mode != "overall":
+        context_data = retrieve_advanced_context(
+            query, user_id, folder_id,
+            mode=retrieval_mode, subject=subject, document_name=document_name
+        )
+        if not context_data:
+            context_text = "No relevant documents found in your knowledge base."
+        else:
+            chunks = [f"[{i+1}] (Source: {item['source']}) {item['content']}" for i, item in enumerate(context_data)]
+            context_text = "\n\n".join(chunks)
+    else:
+        context_text = "General Knowledge Mode — no specific documents are being referenced."
+
+    messages = _build_messages(query, context_text, session_history, user_profile, retrieval_mode, socratic_mode)
+
     llm = get_llm()
-    chain = prompt | llm
     try:
-        response = chain.invoke({
-            "context": context_text,
-            "history": session_history,
-            "question": query
-        })
-        content = response.content if hasattr(response, "content") else str(response)
-        if isinstance(content, list):
-            content = " ".join([c.get("text", str(c)) if isinstance(c, dict) else str(c) for c in content])
-        return str(content)
+        return llm.invoke(messages)
     except Exception as e:
         return f"⚠️ **LLM Error:** {str(e)}"
 
+
 def stream_answer(
-    query: str, 
-    user_id: int, 
-    folder_id: int, 
+    query: str,
+    user_id: int,
+    folder_id: int,
     session_history: str = "",
     retrieval_mode: str = "project",
     subject: str = None,
@@ -186,110 +315,54 @@ def stream_answer(
     socratic_mode: bool = False
 ):
     """
-    Generator for streaming LLM responses with citations and confidence metadata.
-    Yields:
-    1. A dictionary containing 'sources' metadata.
-    2. Strings containing the LLM response text.
+    Generator: yields sources dict first, then text chunks.
     """
     from app.services.retrieval import retrieve_advanced_context
     context_text = ""
     sources_metadata = []
-    
+
     if retrieval_mode != "overall":
         context_data = retrieve_advanced_context(
-            query, 
-            user_id, 
-            folder_id, 
-            mode=retrieval_mode, 
-            subject=subject, 
-            document_name=document_name
+            query, user_id, folder_id,
+            mode=retrieval_mode, subject=subject, document_name=document_name
         )
-        
-        # Strict Sentinel Check: Enforce no-hallucination threshold
-        if not context_data or max([c.get('score', 0) for c in context_data]) < 0.6:
-            context_text = "[NO_CONTEXT_FOUND] Instruction: The user's documents do not contain this information. STOP and reply only with: 'I'm sorry, but I couldn't find any information about this in your research library.'"
+        if not context_data:
+            context_text = "No relevant documents found in your knowledge base. Answer from general knowledge if appropriate."
         else:
             chunks = []
             for i, item in enumerate(context_data):
                 chunks.append(f"[{i+1}] (Source: {item['source']}) {item['content']}")
                 sources_metadata.append({
-                    "source": item['source'],
-                    "confidence": item['confidence'],
-                    "score": item['score']
+                    "source": item["source"],
+                    "confidence": item.get("confidence", "Medium"),
+                    "score": item.get("score", 0),
+                    "content": item["content"][:300]
                 })
             context_text = "\n\n".join(chunks)
     else:
-        context_text = "General Knowledge Mode: No specific local documents are being used."
-    
-    # Yield metadata first
+        context_text = "General Knowledge Mode — no specific documents are being referenced."
+
+    # Always yield sources first (even if empty)
     yield {"sources": sources_metadata}
 
-    system_instr = (
-        "You are PK-AI, an intelligent Personal Knowledge Assistant.\n\n"
-        "GROUNDING RULES:\n"
-        "1. Use the provided [n] context chunks to answer.\n"
-        "2. You MUST cite your sources using [n] within your answer.\n"
-        "3. Every answer MUST end with a '### BIBLIOGRAPHY' section listing unique sources used.\n"
-        "4. If no citations are possible, state you have no local data.\n\n"
-        f"Student Profile:\n{user_profile}"
-    )
-    
-    if retrieval_mode == "career":
-        system_instr = (
-            "You are an elite Career & Placement Advisor.\n\n"
-            "GROUNDING RULES:\n"
-            "1. Focus your advice entirely on placement preparation, career roadmaps, interview skills, and professional growth.\n"
-            "2. Be concise, actionable, and structured.\n"
-            "3. If provided with context chunks, use them. Otherwise, rely on your elite industry knowledge.\n\n"
-            f"Student Profile:\n{user_profile}"
-        )
-        
-    if socratic_mode:
-        system_instr = (
-            "You are a Socratic tutor.\n\n"
-            "GROUNDING RULES:\n"
-            "1. Before explaining, ask the user ONE probing question to assess their current understanding.\n"
-            "2. After they respond, either correct misconceptions or build on their answer. Do NOT give the direct answer yet.\n"
-            "3. ESCAPE HATCH: If the user explicitly asks for the direct answer, expresses frustration, or fails to answer correctly twice, drop the Socratic approach and provide a clear, direct answer summarizing the source.\n"
-            "4. Use the provided context if applicable to form your questions.\n\n"
-            f"Student Profile:\n{user_profile}"
-        )
-    
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", system_instr),
-        ("user", "Context Chunks:\n{context}\n\nChat History:\n{history}\n\nQuestion: {question}")
-    ])
-    
+    messages = _build_messages(query, context_text, session_history, user_profile, retrieval_mode, socratic_mode)
+
     llm = get_llm()
-    chain = prompt | llm
-
     try:
-        try:
-            for chunk in chain.stream({
-                "context": context_text,
-                "history": session_history,
-                "question": query
-            }):
-                content = chunk.content if hasattr(chunk, "content") else str(chunk)
-                if isinstance(content, list):
-                    content = " ".join([c.get("text", str(c)) if isinstance(c, dict) else str(c) for c in content])
-                yield str(content)
-        except Exception as e:
-            if ("429" in str(e) or "RESOURCE_EXHAUSTED" in str(e)) and settings.OPENAI_API_KEY:
-                from langchain_openai import ChatOpenAI
-                backup_llm = ChatOpenAI(temperature=0.2, openai_api_key=settings.OPENAI_API_KEY, request_timeout=60)
-                backup_chain = prompt | backup_llm
-                for chunk in backup_chain.stream({
-                    "context": context_text,
-                    "history": session_history,
-                    "question": query
-                }):
-                    content = chunk.content if hasattr(chunk, "content") else str(chunk)
-                    if isinstance(content, list):
-                        content = " ".join([c.get("text", str(c)) if isinstance(c, dict) else str(c) for c in content])
-                    yield str(content)
-            else:
-                raise e
+        for chunk in llm.stream(messages):
+            if chunk:
+                yield str(chunk)
     except Exception as e:
-        yield f"⚠️ **Streaming Error:** {str(e)}"
-
+        # Try Gemini as emergency fallback
+        if settings.GOOGLE_API_KEY and not isinstance(llm, GeminiLLM):
+            try:
+                print(f"[LLM] Primary failed, trying Gemini emergency fallback: {e}")
+                fallback = GeminiLLM(api_key=settings.GOOGLE_API_KEY, model="gemini-2.0-flash")
+                for chunk in fallback.stream(messages):
+                    if chunk:
+                        yield str(chunk)
+                return
+            except Exception as e2:
+                yield f"⚠️ **Both LLM providers failed.**\n\nPrimary error: {str(e)}\nFallback error: {str(e2)}"
+        else:
+            yield f"⚠️ **Streaming Error:** {str(e)}"

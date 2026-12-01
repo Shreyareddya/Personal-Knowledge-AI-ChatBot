@@ -11,7 +11,7 @@ const Dashboard = ({ token, onClose }) => {
   const [performanceData, setPerformanceData] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  const API_URL = "http://localhost:8000/api";
+  const API_URL = "http://localhost:8888/api";
 
   useEffect(() => {
     fetchAnalytics();
