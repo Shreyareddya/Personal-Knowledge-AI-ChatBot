@@ -1,6 +1,5 @@
 import os
 import fitz  # PyMuPDF
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.vector_store.chroma_client import get_chroma_collection
 import uuid
 
@@ -92,6 +91,9 @@ import json
 
 def _index_content(text: str, metadata: dict):
     """Internal helper to chunk and index content into ChromaDB."""
+    from app.core.config import settings
+    from llama_index.embeddings.openai import OpenAIEmbedding
+
     collection = get_chroma_collection()
     
     # Configure storage context with Chroma
@@ -103,11 +105,16 @@ def _index_content(text: str, metadata: dict):
     
     doc = Document(text=text, metadata=metadata)
     
-    # Index the document
+    embed_model = None
+    if settings.OPENAI_API_KEY:
+        embed_model = OpenAIEmbedding(api_key=settings.OPENAI_API_KEY)
+
+    # Index the document using OpenAI embeddings if configured
     VectorStoreIndex.from_documents(
         [doc], 
         storage_context=storage_context,
-        transformations=[splitter]
+        transformations=[splitter],
+        embed_model=embed_model
     )
     return {"status": "success"}
 

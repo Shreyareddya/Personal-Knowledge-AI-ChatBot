@@ -18,9 +18,17 @@ _cross_encoder_cache = None
 def get_index():
     global _index_cache
     if _index_cache is None:
+        from app.core.config import settings
+        from llama_index.embeddings.openai import OpenAIEmbedding
+
         collection = get_chroma_collection()
         vector_store = ChromaVectorStore(chroma_collection=collection)
-        _index_cache = VectorStoreIndex.from_vector_store(vector_store)
+
+        embed_model = None
+        if settings.OPENAI_API_KEY:
+            embed_model = OpenAIEmbedding(api_key=settings.OPENAI_API_KEY)
+
+        _index_cache = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
     return _index_cache
 
 

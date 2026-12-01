@@ -9,7 +9,7 @@ const ExamPortal = ({ token, folderId, topic, onClose }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [selectedQuestion, setSelectedQuestion] = useState(null);
 
-  const API_URL = "http://localhost:8000/api";
+  const API_URL = "http://localhost:8888/api";
 
   useEffect(() => {
     fetchQuestions();

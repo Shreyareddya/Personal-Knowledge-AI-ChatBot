@@ -7,13 +7,16 @@ import {
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { motion } from 'framer-motion';
 
 import Login from './Login';
 import Dashboard from './Dashboard';
 import ExamPortal from './ExamPortal';
+import ExamPredictor from './ExamPredictor';
 import KnowledgeGraph from './KnowledgeGraph';
+import PerformanceDashboard from './PerformanceDashboard';
 
-const API_URL = "http://localhost:8000/api";
+const API_URL = "http://localhost:8888/api";
 
 const THEMES = {
   dark: { name: 'Dark', bg: 'bg-slate-950', sidebar: 'bg-slate-900/50', accent: 'text-accent', border: 'border-white/5' },
@@ -89,7 +92,11 @@ const AIAssistant = () => {
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [examPortalOpen, setExamPortalOpen] = useState(false);
   const [graphPortalOpen, setGraphPortalOpen] = useState(false);
+  const [performanceDashboardOpen, setPerformanceDashboardOpen] = useState(false);
   const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [createFolderModalOpen, setCreateFolderModalOpen] = useState(false);
+  const [createFolderModuleType, setCreateFolderModuleType] = useState('');
+  const [createFolderName, setCreateFolderName] = useState('');
 
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -104,11 +111,21 @@ const AIAssistant = () => {
   };
 
   const authFetch = async (url, options = {}) => {
-    const headers = {
-      ...options.headers,
-      'Authorization': `Bearer ${token}`
-    };
-    return fetch(url, { ...options, headers });
+    // Read token fresh from localStorage each call to avoid stale closure issues
+    const currentToken = localStorage.getItem('token');
+    const headers = { ...options.headers };
+    if (currentToken) {
+      headers['Authorization'] = `Bearer ${currentToken}`;
+    }
+    const response = await fetch(url, { ...options, headers, mode: 'cors' });
+    // Auto-logout on 401 to clear stale/expired tokens
+    if (response.status === 401) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+      setToken(null);
+      setUser(null);
+    }
+    return response;
   };
 
   // --- REFS & EFFECTS ---
@@ -178,16 +195,28 @@ const AIAssistant = () => {
   };
 
   const handleCreateFolder = async (moduleType) => {
-    const defaultNames = { project: 'Workspace', subject: 'Subject', career: 'Career Goal' };
-    const name = window.prompt(`Enter name for new ${defaultNames[moduleType]}:`);
-    if (!name) return;
+    setCreateFolderModuleType(moduleType);
+    setCreateFolderName('');
+    setCreateFolderModalOpen(true);
+  };
+
+  const handleCreateFolderSubmit = async () => {
+    if (!createFolderName.trim()) return;
     try {
-      const params = new URLSearchParams({ name, module: moduleType });
+      const params = new URLSearchParams({ name: createFolderName.trim(), module: createFolderModuleType });
       const res = await authFetch(`${API_URL}/folders/?${params.toString()}`, { method: 'POST' });
       if (res.ok) {
         fetchDiscovery();
+        setCreateFolderModalOpen(false);
+      } else {
+        const errData = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        console.error('Folder creation failed:', res.status, errData);
+        alert(`Failed to create ${createFolderModuleType}: ${errData.detail || res.status}`);
       }
-    } catch (err) { console.error("Folder creation failed", err); }
+    } catch (err) {
+      console.error("Folder creation failed", err);
+      alert(`Network error: ${err.message}`);
+    }
   };
 
   const fetchInsights = async () => {
@@ -240,25 +269,44 @@ const AIAssistant = () => {
         }
       }
 
-      // Step 2: Handle the Chat query via Query Parameters (FastAPI expects them in URL)
-      const params = new URLSearchParams();
-      params.append('query', inputValue);
-      params.append('retrieval_mode', retrievalMode);
+      // Step 2: Handle the Chat query via POST body (FastAPI expects form data)
+      const formData = new FormData();
+      formData.append('query', inputValue);
+      formData.append('retrieval_mode', retrievalMode);
+      formData.append('folder_id', activeFolder?.id || 1);
       
-      if (activeFolder && activeFolder.id) {
-          params.append('folder_id', activeFolder.id);
-      }
-      if (retrievalMode === 'subject') params.append('subject', selectedSubject);
-      if (retrievalMode === 'document') params.append('document_name', selectedDocument);
+      if (retrievalMode === 'subject') formData.append('subject', selectedSubject || '');
+      if (retrievalMode === 'document') formData.append('document_name', selectedDocument || '');
 
-      const res = await authFetch(`${API_URL}/chat/stream?${params.toString()}`, { method: 'POST' });
+      console.log("Chat request:", { query: inputValue, retrieval_mode: retrievalMode, folder_id: activeFolder?.id });
+
+      let res;
+      try {
+        res = await authFetch(`${API_URL}/chat/stream`, { 
+          method: 'POST',
+          body: formData
+        });
+        console.log("Chat fetch response:", res);
+      } catch (fetchErr) {
+        console.error("Fetch failed:", fetchErr);
+        setMessages(prev => [...prev, { role: 'assistant', content: `❌ Network Error: ${fetchErr.message}. Make sure the backend is running on http://localhost:8888` }]);
+        setIsLoading(false);
+        return;
+      }
       
       if (!res.ok) {
-          if (res.status === 401) {
-              handleLogout();
-              return;
-          }
-          throw new Error(await res.text());
+        const errorText = await res.text().catch(() => `HTTP ${res.status}`);
+        console.error("Backend error:", res.status, errorText);
+        setMessages(prev => [...prev, { role: 'assistant', content: `❌ Server Error: ${errorText}` }]);
+        setIsLoading(false);
+        return;
+      }
+
+      if (!res.body) {
+        console.error("No response body from chat stream.", res);
+        setMessages(prev => [...prev, { role: 'assistant', content: `❌ Stream Error: response body unavailable.` }]);
+        setIsLoading(false);
+        return;
       }
 
       setMessages(prev => [...prev, { role: 'assistant', content: "" }]);
@@ -267,42 +315,58 @@ const AIAssistant = () => {
       const decoder = new TextDecoder();
       let currentAnswer = "";
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n');
-        
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6).trim();
-            if (dataStr === '[DONE]') break;
-            if (!dataStr) continue;
-            
-            try {
-               const parsed = JSON.parse(dataStr);
-               if (parsed.content) {
-                  currentAnswer += parsed.content;
-                  setMessages(prev => {
-                     const newArray = [...prev];
-                     newArray[newArray.length - 1] = { role: 'assistant', content: currentAnswer };
-                     return newArray;
-                  });
-               } else if (parsed.sources) {
-                  setCurrentCitations(parsed.sources);
-               }
-            } catch(e) {}
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          
+          const chunk = decoder.decode(value, { stream: true });
+          const lines = chunk.split('\n');
+          
+          for (const line of lines) {
+            if (line.startsWith('data: ')) {
+              const dataStr = line.slice(6).trim();
+              if (dataStr === '[DONE]') break;
+              if (!dataStr) continue;
+              
+              try {
+                 const parsed = JSON.parse(dataStr);
+                 if (parsed.content) {
+                    currentAnswer += parsed.content;
+                    setMessages(prev => {
+                       const newArray = [...prev];
+                       newArray[newArray.length - 1] = { role: 'assistant', content: currentAnswer };
+                       return newArray;
+                    });
+                 } else if (parsed.sources) {
+                    setCurrentCitations(parsed.sources);
+                 } else if (parsed.error) {
+                    setMessages(prev => [...prev, {
+                      role: 'assistant',
+                      content: 'Something went wrong: ' + parsed.detail,
+                      isError: true
+                    }]);
+                    setIsLoading(false);
+                    return;
+                 }
+              } catch(e) {
+                console.debug("JSON parse error on:", dataStr, e);
+              }
+            }
           }
         }
+      } catch (streamErr) {
+        console.error("Stream error:", streamErr);
+        setMessages(prev => [...prev, { role: 'assistant', content: `⚠️ Stream Error: ${streamErr.message}` }]);
       }
       
       setAttachedFile(null);
-      
+      setIsLoading(false);
     } catch (err) {
-      setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${err.message}` }]);
+      console.error("Chat error:", err);
+      setMessages(prev => [...prev, { role: 'assistant', content: `❌ Error: ${err.message}` }]);
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   const handleUrlIngest = async (url) => {
@@ -483,30 +547,30 @@ const AIAssistant = () => {
 
           <div className="space-y-1">
             <span className="px-3 text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 block">Coming Soon</span>
-            <div 
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-500 bg-white/2 border border-slate-700/30 opacity-60"
-              title="Performance analytics coming in v2.1"
+            <button 
+              onClick={() => setPerformanceDashboardOpen(true)}
+              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-300 hover:text-white hover:bg-white/5 transition-all border border-transparent hover:border-white/10"
             >
               <LayoutDashboard size={16} />
               <span>Performance Map</span>
-              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-slate-700/30 rounded-md">v2.1</span>
-            </div>
-            <div 
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-500 bg-white/2 border border-slate-700/30 opacity-60"
-              title="Exam prep tools coming in v2.2"
+              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-accent/20 text-accent rounded-md">v2.1</span>
+            </button>
+            <button 
+              onClick={() => setExamPortalOpen(true)}
+              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-300 hover:text-white hover:bg-white/5 transition-all border border-transparent hover:border-white/10"
             >
               <Award size={16} />
               <span>Exam Predictor</span>
-              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-slate-700/30 rounded-md">v2.2</span>
-            </div>
-            <div 
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-500 bg-white/2 border border-slate-700/30 opacity-60"
-              title="Visual concept mapping coming in v2.2"
+              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-accent/20 text-accent rounded-md">v2.2</span>
+            </button>
+            <button 
+              onClick={() => setGraphPortalOpen(true)}
+              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-slate-300 hover:text-white hover:bg-white/5 transition-all border border-transparent hover:border-white/10"
             >
               <Share2 size={16} />
               <span>Knowledge Graph</span>
-              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-slate-700/30 rounded-md">v2.2</span>
-            </div>
+              <span className="ml-auto text-[8px] font-bold uppercase px-2 py-1 bg-accent/20 text-accent rounded-md">v2.2</span>
+            </button>
           </div>
 
           <div className="pt-6 border-t border-white/5 mt-6">
@@ -801,10 +865,8 @@ const AIAssistant = () => {
        )}
 
        {examPortalOpen && (
-         <ExamPortal 
+         <ExamPredictor 
            token={token} 
-           folderId={activeFolder.id} 
-           topic={selectedSubject} 
            onClose={() => setExamPortalOpen(false)} 
          />
        )}
@@ -812,8 +874,65 @@ const AIAssistant = () => {
        {graphPortalOpen && (
          <KnowledgeGraph 
            token={token} 
+           folderId={activeFolder.id}
+           folderName={activeFolder.name}
            onClose={() => setGraphPortalOpen(false)} 
          />
+       )}
+
+       {performanceDashboardOpen && (
+         <PerformanceDashboard 
+           token={token} 
+           folderId={activeFolder.id}
+           onClose={() => setPerformanceDashboardOpen(false)} 
+         />
+       )}
+
+       {/* Create Folder Modal */}
+       {createFolderModalOpen && (
+         <div className="fixed inset-0 z-[300] flex items-center justify-center backdrop-blur-3xl bg-slate-950/80">
+           <motion.div 
+             initial={{ opacity: 0, scale: 0.9 }}
+             animate={{ opacity: 1, scale: 1 }}
+             className="glass w-full max-w-md rounded-[2.5rem] border border-white/10 shadow-2xl overflow-hidden"
+           >
+             <div className="p-8 border-b border-white/5">
+               <h2 className="text-2xl font-black text-white tracking-tight uppercase">
+                 Create New {createFolderModuleType}
+               </h2>
+               <p className="text-slate-400 text-sm mt-2">
+                 Enter a name for your new {createFolderModuleType.toLowerCase()}.
+               </p>
+             </div>
+             
+             <div className="p-8">
+               <input
+                 type="text"
+                 value={createFolderName}
+                 onChange={(e) => setCreateFolderName(e.target.value)}
+                 placeholder={`Enter ${createFolderModuleType} name...`}
+                 className="w-full p-4 bg-white/5 border border-white/10 rounded-2xl text-white placeholder-slate-400 focus:outline-none focus:border-accent/50 focus:ring-1 focus:ring-accent/20"
+                 onKeyPress={(e) => e.key === 'Enter' && handleCreateFolderSubmit()}
+               />
+               
+               <div className="flex gap-3 mt-6">
+                 <button
+                   onClick={() => setCreateFolderModalOpen(false)}
+                   className="flex-1 p-4 bg-white/5 border border-white/10 rounded-2xl text-slate-300 hover:bg-white/10 transition-all"
+                 >
+                   Cancel
+                 </button>
+                 <button
+                   onClick={handleCreateFolderSubmit}
+                   disabled={!createFolderName.trim()}
+                   className="flex-1 p-4 bg-accent border border-accent/20 rounded-2xl text-white font-bold hover:bg-accent/80 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                 >
+                   Create
+                 </button>
+               </div>
+             </div>
+           </motion.div>
+         </div>
        )}
     </div>
   );

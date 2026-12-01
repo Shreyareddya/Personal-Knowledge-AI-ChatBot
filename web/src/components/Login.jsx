@@ -6,7 +6,7 @@ const Login = ({ onLoginSuccess }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const API_URL = "http://localhost:8000/api";
+  const API_URL = "http://localhost:8888/api";
 
   const handleSubmit = async (e) => {
     e.preventDefault();

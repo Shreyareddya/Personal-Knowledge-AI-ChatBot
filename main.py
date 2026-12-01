@@ -1,6 +1,21 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api import router
+from app.core.config import settings
+
+# ─── CRITICAL: Validate LLM Config Before Server Starts ───────────────────────
+print("\n" + "="*80)
+print("🔍 STARTUP VALIDATION: Checking LLM Configuration...")
+print("="*80)
+try:
+    settings.validate_llm_config()
+    print(f"✅ LLM Provider: {settings.LLM_PROVIDER}")
+    print("✅ API Key validation passed")
+except ValueError as e:
+    print(f"\n{e}\n")
+    print("="*80)
+    raise SystemExit(1)
+print("="*80 + "\n")
 
 app = FastAPI(
     title="Personal Knowledge AI",
@@ -11,7 +26,7 @@ app = FastAPI(
 # Set up CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

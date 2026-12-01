@@ -252,17 +252,21 @@ def chat(
 
 @api_router.post("/chat/stream")
 async def chat_stream(
-    folder_id: int,
-    query: str,
-    retrieval_mode: str = "project",
-    subject: str = None,
-    document_name: str = None,
-    session_id: int = None,
-    socratic_mode: bool = False,
+    folder_id: int = Form(...),
+    query: str = Form(...),
+    retrieval_mode: str = Form("project"),
+    subject: str = Form(None),
+    document_name: str = Form(None),
+    session_id: int = Form(None),
+    socratic_mode: bool = Form(False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     user_id = current_user.id
+    
+    if retrieval_mode == "overall":
+        folder_id = None
+        
     if not session_id:
         chat_session = ChatSession(user_id=user_id, folder_id=folder_id, title=query[:30])
         db.add(chat_session)
@@ -288,24 +292,37 @@ async def chat_stream(
 
         # Send session_id first as a special message
         yield f"data: {json.dumps({'session_id': session_id})}\n\n"
-        
-        for chunk in stream_answer(query, user_id, folder_id, history_str, retrieval_mode, subject, document_name, user_profile, socratic_mode):
-            if isinstance(chunk, dict):
-                # This is metadata (sources)
-                yield f"data: {json.dumps(chunk)}\n\n"
-            else:
-                # This is content string
-                full_answer += chunk
-                yield f"data: {json.dumps({'content': chunk})}\n\n"
-        
-        # After stream ends, save assistant message to DB
-        new_db = next(get_db()) # Separate session for post-stream save
-        ai_msg = ChatMessage(session_id=session_id, role="assistant", content=full_answer)
-        new_db.add(ai_msg)
-        new_db.commit()
+        try:
+            for chunk in stream_answer(query, user_id, folder_id, history_str, retrieval_mode, subject, document_name, user_profile, socratic_mode):
+                if isinstance(chunk, dict):
+                    # This is metadata (sources)
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                else:
+                    # This is content string
+                    full_answer += chunk
+                    yield f"data: {json.dumps({'content': chunk})}\n\n"
+        except Exception as exc:
+            error_payload = {
+                'error': 'Stream failed',
+                'detail': str(exc)
+            }
+            print(f"DEBUG /chat/stream ERROR: {exc}")
+            yield f"data: {json.dumps(error_payload)}\n\n"
+        finally:
+            try:
+                new_db = next(get_db())
+                ai_msg = ChatMessage(session_id=session_id, role="assistant", content=full_answer)
+                new_db.add(ai_msg)
+                new_db.commit()
+            except Exception as save_exc:
+                print(f"DEBUG /chat/stream DB save failed: {save_exc}")
         yield "data: [DONE]\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 # ─── Sessions ─────────────────────────────────────────────────────────────────
 
@@ -478,6 +495,38 @@ def predict_exam(folder_id: int, topic: str = "General", current_user: User = De
 def get_graph(folder_id: int = None, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from app.services.concept_extractor import get_semantic_graph
     return get_semantic_graph(current_user.id, folder_id, db)
+
+@api_router.get("/knowledge-graph/")
+def get_knowledge_graph(folder_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.models.graph import ConceptNode, ConceptEdge
+    nodes = db.query(ConceptNode).filter(ConceptNode.folder_id == folder_id, ConceptNode.user_id == current_user.id).all()
+    edges = db.query(ConceptEdge).filter(ConceptEdge.folder_id == folder_id).all()
+    return {
+        "nodes": [{"id": n.id, "concept_name": n.concept_name, "definition": n.definition, "frequency": n.frequency} for n in nodes],
+        "edges": [{"source_node_id": e.source_node_id, "target_node_id": e.target_node_id, "relation_type": e.relation_type} for e in edges]
+    }
+
+@api_router.post("/exam-predictor/")
+def predict_exam_questions(folder_id: int, question_types: list = None, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.exam import predict_exam_questions
+    if not question_types:
+        question_types = ["5-mark", "10-mark"]
+    return predict_exam_questions(current_user.id, folder_id, question_types)
+
+@api_router.get("/performance-map/")
+def get_performance_map(folder_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.analytics import get_performance_stats
+    stats = get_performance_stats(current_user.id, db)
+    return {
+        "concepts": [
+            {"name": item["topic"], "mastery": item["mastery"]}
+            for item in stats.get("performance", [])
+        ],
+        "weak_areas": [
+            {"topic": item["topic"], "gap": 100 - item["mastery"]}
+            for item in stats.get("weak_areas", [])
+        ]
+    }
 
 # ─── Career Gap Engine ────────────────────────────────────────────────────────
 
